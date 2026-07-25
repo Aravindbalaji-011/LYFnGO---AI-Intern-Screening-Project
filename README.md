@@ -67,7 +67,7 @@ Milvus needs **no installation** — Milvus Lite runs embedded from a local file
 ### Install
 
 ```bash
-git clone https://github.com/Yogeshwaran-Projects/rag-pipeline.git
+git clone https://github.com/Aravindbalaji011-Projects/rag-pipeline.git
 cd rag-pipeline
 
 # Using uv (recommended — https://astral.sh/uv)
