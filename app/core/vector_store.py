@@ -53,8 +53,17 @@ class MilvusStore:
         self._client: MilvusClient | None = None
         self._lock = threading.Lock()
         self._loaded = False
+        # Bumped on every write. Caches derived from the collection — the
+        # lexical index in `app.core.retrieval` — watch this to know when the
+        # snapshot they were built from went stale.
+        self._generation = 0
 
     # -- lifecycle ------------------------------------------------------------
+
+    @property
+    def generation(self) -> int:
+        """Monotonic counter identifying the current state of the collection."""
+        return self._generation
 
     @property
     def client(self) -> MilvusClient:
@@ -192,6 +201,7 @@ class MilvusStore:
         count = int(result.get("insert_count", len(records))) if isinstance(result, dict) else len(
             records
         )
+        self._generation += 1
         logger.info(
             "Inserted vectors", extra={"collection": self.collection, "count": count}
         )
@@ -231,6 +241,7 @@ class MilvusStore:
                 detail=f"doc_id {doc_id!r}: {type(exc).__name__}: {exc}",
             ) from exc
 
+        self._generation += 1
         logger.info("Deleted document", extra={"doc_id": doc_id, "chunks": len(existing)})
         return len(existing)
 
@@ -240,6 +251,7 @@ class MilvusStore:
             if self.client.has_collection(self.collection):
                 self.client.drop_collection(self.collection)
                 self._loaded = False
+                self._generation += 1
                 logger.info("Dropped collection", extra={"collection": self.collection})
         except Exception as exc:
             raise VectorStoreError(
@@ -255,8 +267,13 @@ class MilvusStore:
         top_k: int,
         doc_ids: list[str] | None = None,
         threshold: float | None = None,
+        relative_floor: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Cosine similarity search, optionally scoped to specific documents."""
+        """Cosine similarity search, optionally scoped to specific documents.
+
+        Both floors default to the configured values and are disabled out of
+        the box; see `Settings.similarity_threshold` for why.
+        """
         self.ensure_collection()
 
         expression = ""
@@ -294,6 +311,7 @@ class MilvusStore:
                 ) from retry_exc
 
         cutoff = settings.similarity_threshold if threshold is None else threshold
+        floor = settings.relative_score_floor if relative_floor is None else relative_floor
         candidates = list(raw[0]) if raw else []
 
         # Relative cutoff. An absolute floor alone lets weak-but-not-terrible
@@ -301,9 +319,9 @@ class MilvusStore:
         # question whose best match scores 0.59 is noise, but it clears 0.15.
         # Dropping anything far below the best hit keeps the context clean
         # without needing a threshold tuned per corpus.
-        if candidates:
+        if candidates and floor > 0.0:
             best = max(float(c.get("distance", 0.0)) for c in candidates)
-            cutoff = max(cutoff, best * settings.relative_score_floor)
+            cutoff = max(cutoff, best * floor)
 
         hits: list[dict[str, Any]] = []
 
@@ -330,6 +348,49 @@ class MilvusStore:
             extra={"requested": top_k, "returned": len(hits), "threshold": cutoff},
         )
         return hits
+
+    def all_chunks(self, limit: int) -> list[dict[str, Any]]:
+        """Every stored chunk, in the same shape `search` returns.
+
+        Backs the in-memory lexical index. `score` is None because these rows
+        were not ranked against any query — the retriever fills it in for the
+        handful of chunks that reach the final result.
+        """
+        try:
+            if not self.client.has_collection(self.collection):
+                return []
+
+            self._ensure_loaded()
+            rows = self.client.query(
+                collection_name=self.collection,
+                filter="",
+                output_fields=OUTPUT_FIELDS,
+                limit=limit,
+            )
+        except Exception as exc:
+            raise VectorStoreError(
+                "Could not read chunks for the lexical index.",
+                detail=f"{type(exc).__name__}: {exc}",
+            ) from exc
+
+        if len(rows) >= limit:
+            logger.warning(
+                "Lexical index truncated; keyword matches beyond the limit are unreachable",
+                extra={"limit": limit},
+            )
+
+        return [
+            {
+                "text": row.get("text", ""),
+                "score": None,
+                "source": row.get("source", ""),
+                "source_type": row.get("source_type", ""),
+                "doc_id": row.get("doc_id", ""),
+                "chunk_index": int(row.get("chunk_index", 0) or 0),
+                "metadata": row.get("metadata") or {},
+            }
+            for row in rows
+        ]
 
     def stats(self) -> dict[str, Any]:
         """Collection statistics for the health/stats endpoints."""

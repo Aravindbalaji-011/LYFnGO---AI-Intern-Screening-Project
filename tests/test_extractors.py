@@ -108,6 +108,17 @@ class TestPDFExtractor:
         with pytest.raises(ExtractionError, match="not found"):
             PDFExtractor().extract(tmp_path / "nope.pdf")
 
+    def test_unmapped_glyph_markers_are_stripped(self):
+        """Icon fonts render as `(cid:NNN)` and weld themselves onto contact details.
+
+        Producing such a PDF from reportlab is not practical, so the substitution
+        is exercised directly on the pattern the extractor applies.
+        """
+        from app.extractors.pdf import _CID_MARKER
+
+        raw = "(cid:263)name@example.com|(cid:294)9342449147"
+        assert _CID_MARKER.sub("", raw) == "name@example.com|9342449147"
+
 
 @pytest.mark.skipif(not HAS_TESSERACT, reason="tesseract binary is not installed")
 class TestImageExtractor:

@@ -213,9 +213,25 @@ class TestErrorContract:
 
 
 class TestRelevanceFiltering:
-    """The relative score floor keeps weak matches out of the LLM context."""
+    """The score floors are opt-in, and still work when switched on.
 
-    def test_weak_matches_are_dropped(self, client):
+    They ship disabled: an absolute floor tuned for prose silently discards
+    every chunk of a document whose answer is a literal, which is what broke
+    contact-detail lookup. See `TestLiteralAnswerRetrieval`.
+    """
+
+    @pytest.fixture
+    def strict_floors(self, monkeypatch) -> None:
+        # `settings` is a singleton shared by every importer, so patching the
+        # attribute reaches the retrieval code under test.
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "similarity_threshold", 0.15)
+        monkeypatch.setattr(settings, "relative_score_floor", 0.6)
+
+    def test_weak_matches_are_dropped_when_the_floor_is_enabled(
+        self, client, strict_floors
+    ):
         client.post(
             "/load",
             data={
@@ -235,7 +251,78 @@ class TestRelevanceFiltering:
         sources = answered["sources"]
         assert sources, "the relevant chunk must survive filtering"
 
-        best = sources[0]["score"]
+        best = max(s["score"] for s in sources)
         # Nothing far below the top hit should be passed along as context.
         assert all(s["score"] >= best * 0.6 for s in sources)
-        assert "240ms" in sources[0]["text"] or "38ms" in sources[0]["text"]
+        assert any("240ms" in s["text"] or "38ms" in s["text"] for s in sources)
+
+    def test_defaults_do_not_gate_on_score(self, client):
+        """The regression: a low-scoring answer must still reach the LLM."""
+        client.post("/load", data={"text": "Reachable content about vector databases."})
+
+        answered = client.post(
+            "/query", json={"query": "zzz unrelated gibberish query", "top_k": 5}
+        ).json()
+
+        assert answered["sources"], "default settings must not filter everything out"
+
+
+class TestLiteralAnswerRetrieval:
+    """Questions whose answer is a literal, not a paraphrase.
+
+    A resume writes `+91 93845 01441`, never "my phone number is ...", so the
+    contact line scores ~0.01 cosine against "What is the phone number?" —
+    below unrelated prose. Dense-only retrieval ranked it last and the old
+    score floor then discarded it, so the pipeline reported that a resume
+    containing a phone number contained none.
+    """
+
+    RESUME = (
+        "ARAVIND BALAJI P\n"
+        "Aspiring AI / Machine Learning Engineer\n"
+        "+91 93845 01441 | aravindbalaji011@gmail.com | github.com/example\n\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Final-year Computer Science student with hands-on experience building "
+        "end-to-end machine learning systems, from data collection and feature "
+        "engineering through model training, evaluation and deployment.\n\n"
+        "EXPERIENCE\n"
+        "Trained supervised models on real client datasets, owning the workflow "
+        "from exploratory analysis to a deployment-ready pipeline. Engineered "
+        "predictive features from qualifying positions and lap times, handling "
+        "missing values across a high-dimensional dataset."
+    )
+
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "What is the phone number?",
+            "What is the contact number?",
+            "What is the mobile number?",
+        ],
+    )
+    def test_phone_number_is_retrieved(self, client, question):
+        client.post("/load", data={"text": self.RESUME})
+
+        answered = client.post("/query", json={"query": question, "top_k": 3}).json()
+
+        context = " ".join(source["text"] for source in answered["sources"])
+        assert "93845 01441" in context, f"{question!r} did not retrieve the number"
+
+    def test_email_address_is_retrieved(self, client):
+        client.post("/load", data={"text": self.RESUME})
+
+        answered = client.post(
+            "/query", json={"query": "What is the email address?", "top_k": 3}
+        ).json()
+
+        context = " ".join(source["text"] for source in answered["sources"])
+        assert "aravindbalaji011@gmail.com" in context
+
+    def test_searching_the_raw_number_finds_the_document(self, client):
+        """The lexical leg matches digits the embedding cannot represent."""
+        client.post("/load", data={"text": self.RESUME})
+
+        answered = client.post("/query", json={"query": "9384501441", "top_k": 3}).json()
+
+        context = " ".join(source["text"] for source in answered["sources"])
+        assert "93845 01441" in context

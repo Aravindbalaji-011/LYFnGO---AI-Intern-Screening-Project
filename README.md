@@ -160,7 +160,11 @@ Every setting is an environment variable read from `.env`, validated by Pydantic
 | `CHUNK_SIZE` | `800` | Characters per chunk |
 | `CHUNK_OVERLAP` | `150` | Overlap between chunks; must be `< CHUNK_SIZE` |
 | `DEFAULT_TOP_K` | `5` | Chunks retrieved per query |
-| `SIMILARITY_THRESHOLD` | `0.15` | Cosine floor; below this a chunk is discarded |
+| `SIMILARITY_THRESHOLD` | `0.0` | Cosine floor; `0.0` disables. See *Hybrid retrieval* below |
+| `RELATIVE_SCORE_FLOOR` | `0.0` | Drop chunks below this fraction of the best hit; `0.0` disables |
+| `HYBRID_RETRIEVAL` | `true` | Fuse dense vector search with a BM25 keyword index |
+| `RETRIEVAL_CANDIDATES` | `30` | Candidates per leg before fusion |
+| `ENTITY_CARD` | `true` | Store one extra chunk per source labelling its contact details |
 | `MAX_UPLOAD_MB` | `20` | Upload size limit |
 | `TESSERACT_CMD` | *(auto)* | Set only if `tesseract` is not on `PATH` |
 
@@ -395,11 +399,19 @@ Tesseract is installed inside the image, so OCR works without host setup.
 
 **Providers behind an interface.** The task permits GPT, Hugging Face, or NVIDIA NIM. Implementing all three behind `BaseLLMProvider` costs little — NIM and OpenAI share one OpenAI-compatible client — and it means the reviewer can run the project with whatever credential they happen to have, including none.
 
-**Cosine similarity on normalised vectors.** Embeddings are L2-normalised at encode time and the index uses `COSINE`, so scores land in a comparable `0…1` range across models. That makes `SIMILARITY_THRESHOLD` meaningful rather than model-specific.
+**Cosine similarity on normalised vectors.** Embeddings are L2-normalised at encode time and the index uses `COSINE`, so scores land in a comparable `0…1` range across models. That makes `SIMILARITY_THRESHOLD` meaningful rather than model-specific — though it now ships disabled, for the reason below.
+
+**Hybrid retrieval, because dense search cannot see literals.** Embeddings compress away surface detail, so a question whose answer is a *literal* — an identifier, a version, a phone number — has almost nothing to match on. Measured on real resumes, the contact line scores ~0.01 cosine against "What is the phone number?" while unrelated prose about the candidate's projects scores ~0.07: the answer ranks last, and a `0.15` absolute floor then discarded every chunk, so the service confidently reported that a resume containing a phone number contained none.
+
+Three changes address that, in `app/core/retrieval.py` and `app/core/entities.py`:
+
+- **BM25 fused with the vector search.** Keyword matching has the opposite bias to embeddings — exact on literals, blind to paraphrase — so running both covers each one's gap. The two rankings are combined with Reciprocal Rank Fusion, which fuses *ranks* rather than scores and so needs no normalisation constant to reconcile unbounded BM25 sums with bounded cosines.
+- **Entity cards.** Neither retriever can match a word the document never uses: a resume writes `+91 93845 01441`, never "my phone number is …". Each ingested source therefore gets one extra synthetic chunk that restates the contact details it contains in the words people ask with. This is what moves the answer from rank 4 at 0.014 to rank 1 at 0.40.
+- **Score floors off by default.** A cutoff tuned for prose silently deletes correct answers of this shape. Ranking decides what reaches the model; the system prompt handles grounding. Both floors remain available for corpora that need a hard gate.
+
+**Retrieval failure is not an LLM call.** When retrieval returns nothing at all — an empty collection, or a `doc_ids` filter matching no chunks — `/query` returns a plain "nothing relevant was found" instead of prompting the model with empty context. Cheaper, faster, and it cannot hallucinate.
 
 **Overlapping, boundary-aware chunks.** Fixed-width splitting cuts sentences in half and strands answers across boundaries. The splitter prefers paragraph → line → sentence → word breaks, and each chunk's overlap starts at a sentence or word boundary rather than mid-token.
-
-**Retrieval failure is not an LLM call.** If nothing clears the similarity threshold, `/query` returns a plain "nothing relevant was found" instead of prompting the model with empty context — cheaper, faster, and it cannot hallucinate.
 
 **Warm-up at startup, not first request.** The embedding model takes seconds to load. `lifespan` loads it during boot and logs — but does not fail on — errors, so `/health` stays available to report exactly what is broken.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,14 @@ SUPPORTED_EXTENSIONS = frozenset({".pdf"})
 
 # Page markers survive into the chunk text so retrieved answers can cite a page.
 _PAGE_MARKER = "[Page {number}]"
+
+# pdfplumber emits `(cid:NNN)` for glyphs whose font carries no usable character
+# map — overwhelmingly the icon fonts resumes use for their contact header, which
+# turn an email into `(cid:263)name@example.com` and weld a marker onto the phone
+# number beside it. The marker stands for a picture, so it is dropped rather than
+# replaced with a space: substituting whitespace would split words in the other
+# case that produces these codes, ligatures in LaTeX-set documents.
+_CID_MARKER = re.compile(r"\(cid:\d+\)")
 
 
 class PDFExtractor(BaseExtractor):
@@ -62,7 +71,7 @@ class PDFExtractor(BaseExtractor):
                 ),
             ) from exc
 
-        text = self.normalise("\n\n".join(pages))
+        text = self.normalise(_CID_MARKER.sub("", "\n\n".join(pages)))
 
         if not text:
             raise ExtractionError(

@@ -67,11 +67,33 @@ class Settings(BaseSettings):
     # --- Retrieval -----------------------------------------------------------
     default_top_k: int = Field(default=5, gt=0)
     max_top_k: int = Field(default=20, gt=0)
-    similarity_threshold: float = Field(default=0.15, ge=0.0, le=1.0)
+
+    # Both score floors default to OFF. They were 0.15 and 0.6, which silently
+    # broke any question whose answer is a literal rather than a paraphrase: a
+    # resume's contact line scores ~0.01 against "What is the phone number?",
+    # so every chunk fell below the floor, retrieval returned nothing, and the
+    # user was told the document contained no number. Filtering is now the
+    # fused ranking's job, and grounding is the system prompt's. Raise these
+    # only if a specific corpus needs a hard relevance gate.
+    similarity_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
     # Fraction of the best hit's score a chunk must reach to be kept. Guards
     # against weak matches riding along on a permissive absolute threshold.
-    # Set to 0.0 to disable and use the absolute threshold alone.
-    relative_score_floor: float = Field(default=0.6, ge=0.0, le=1.0)
+    relative_score_floor: float = Field(default=0.0, ge=0.0, le=1.0)
+
+    # --- Hybrid retrieval ----------------------------------------------------
+    # Fuse dense vector search with a BM25 keyword index. Set false to fall
+    # back to dense-only retrieval.
+    hybrid_retrieval: bool = True
+    # Candidates drawn from each leg before fusion. Larger widens recall at the
+    # cost of a bigger BM25 scan; it does not change how many chunks the LLM sees.
+    retrieval_candidates: int = Field(default=30, gt=0)
+    # RRF damping constant. Higher flattens the advantage of top ranks.
+    rrf_k: int = Field(default=60, gt=0)
+    # Ceiling on chunks held in the in-memory lexical index.
+    lexical_index_limit: int = Field(default=20_000, gt=0)
+    # Store one extra synthetic chunk per source, labelling the contact details
+    # and links found in it, so questions about them retrieve.
+    entity_card: bool = True
 
     # --- Ingestion limits ----------------------------------------------------
     max_upload_mb: int = Field(default=20, gt=0)

@@ -15,6 +15,8 @@ from typing import Any
 from app.config import settings
 from app.core.chunking import TextChunker
 from app.core.embeddings import EmbeddingService, get_embedding_service
+from app.core.entities import build_entity_card
+from app.core.retrieval import HybridRetriever
 from app.core.vector_store import MilvusStore, get_vector_store
 from app.extractors import SourceType, get_extractor
 from app.llm import BaseLLMProvider, get_llm_provider
@@ -68,6 +70,7 @@ class RAGService:
         self._embedding_service = embedding_service
         self._llm_provider = llm_provider
         self.chunker = chunker or TextChunker()
+        self._retriever: HybridRetriever | None = None
 
     # Resolved lazily so constructing the service never loads a model or opens
     # a database connection — important for fast test collection and startup.
@@ -88,6 +91,12 @@ class RAGService:
         if self._llm_provider is None:
             self._llm_provider = get_llm_provider()
         return self._llm_provider
+
+    @property
+    def retriever(self) -> HybridRetriever:
+        if self._retriever is None:
+            self._retriever = HybridRetriever(self.vector_store, self.embedding_service)
+        return self._retriever
 
     # -- ingestion ------------------------------------------------------------
 
@@ -122,20 +131,44 @@ class RAGService:
                 ),
             )
 
-        embeddings = self.embedding_service.embed_texts([chunk.text for chunk in chunks])
+        texts = [chunk.text for chunk in chunks]
+        metadatas = [chunk.metadata for chunk in chunks]
+
+        # One extra chunk naming the contact details found anywhere in the
+        # document. Without it, values written as bare literals — a phone
+        # number, an email — are unreachable by a question that calls them by
+        # name. See `app.core.entities` for the measurements behind this.
+        card = (
+            build_entity_card(document.text, document.source)
+            if settings.entity_card
+            else None
+        )
+        if card:
+            texts.append(card)
+            metadatas.append(
+                {
+                    "source_metadata": self._compact(document.metadata),
+                    "synthetic": "entity_card",
+                    "chunk_characters": len(card),
+                }
+            )
+
+        embeddings = self.embedding_service.embed_texts(texts)
 
         doc_id = uuid.uuid4().hex[:_DOC_ID_LENGTH]
         records = [
             {
                 "doc_id": doc_id,
-                "text": chunk.text,
+                "text": text,
                 "source": document.source[:_SOURCE_LIMIT],
                 "source_type": document.source_type,
-                "chunk_index": chunk.index,
-                "metadata": chunk.metadata,
+                "chunk_index": index,
+                "metadata": metadata,
                 "embedding": embedding,
             }
-            for chunk, embedding in zip(chunks, embeddings, strict=True)
+            for index, (text, metadata, embedding) in enumerate(
+                zip(texts, metadatas, embeddings, strict=True)
+            )
         ]
 
         self.vector_store.insert(records)
@@ -147,7 +180,8 @@ class RAGService:
                 "doc_id": doc_id,
                 "source": document.source,
                 "source_type": document.source_type,
-                "chunks": len(chunks),
+                "chunks": len(records),
+                "entity_card": bool(card),
                 "characters": document.character_count,
                 "elapsed_ms": elapsed_ms,
             },
@@ -157,7 +191,7 @@ class RAGService:
             doc_id=doc_id,
             source=document.source,
             source_type=document.source_type,
-            chunks_created=len(chunks),
+            chunks_created=len(records),
             characters_extracted=document.character_count,
             elapsed_ms=elapsed_ms,
             metadata=self._compact(document.metadata),
@@ -180,8 +214,7 @@ class RAGService:
             raise ValidationError("Query must not be empty.")
 
         resolved_k = self._resolve_top_k(top_k)
-        embedding = self.embedding_service.embed_query(question)
-        hits = self.vector_store.search(embedding, top_k=resolved_k, doc_ids=doc_ids)
+        hits = self.retriever.retrieve(question, top_k=resolved_k, doc_ids=doc_ids)
 
         if not hits:
             # An honest "nothing indexed matches" beats an ungrounded guess.
